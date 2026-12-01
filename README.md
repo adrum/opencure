@@ -99,9 +99,41 @@ mercure {
 
 | Option       | Default   | Description                                                                                                  |
 | ------------ | --------- | ------------------------------------------------------------------------------------------------------------ |
-| `url`        | required  | `redis://[[user]:password@]host[:port][/db]`, or `rediss://` for TLS                                         |
+| `url`        | required  | `redis://[[user]:password@]host[:port][/db]`, or `rediss://` for TLS. See below for Sentinel and Cluster.    |
+| `mode`       | `standalone` | `standalone`, `sentinel` or `cluster`                                                                     |
 | `stream`     | `mercure` | Stream key shared by every replica of one hub. Use a different key for each app sharing a Redis server.      |
 | `max_length` | `10000`   | Approximate number of updates kept as history (`XADD MAXLEN ~`). A negative value disables trimming.         |
+
+### Sentinel and Cluster
+
+With `mode sentinel`, the URL points at a Sentinel and names the primary with
+`master_name`. Add more Sentinels as `addr` parameters. The userinfo holds the
+Sentinel credentials; the primary's go in the `username` and `password`
+parameters. The transport follows failovers.
+
+```caddyfile
+transport redis {
+	mode sentinel
+	url redis://sentinel-0:26379/3?master_name=mymaster&addr=sentinel-1:26379&addr=sentinel-2:26379&password={$REDIS_PASSWORD}
+}
+```
+
+With `mode cluster`, the URL points at any node, with more seed nodes as `addr`
+parameters. Redis Cluster has no database numbers. The stream is a single key,
+so it lives on one shard: Cluster support lets opencure run against a clustered
+Redis, it does not spread the stream's load.
+
+```caddyfile
+transport redis {
+	mode cluster
+	url redis://:{$REDIS_PASSWORD}@redis-0:6379?addr=redis-1:6379&addr=redis-2:6379
+}
+```
+
+All modes accept go-redis's connection parameters, such as `dial_timeout`,
+`read_timeout` and `pool_size`.
+
+### Shared Redis servers
 
 If the Redis server is shared with your application, give Mercure its own
 database number (for example `redis://redis:6379/3`). Otherwise a Laravel
@@ -141,6 +173,22 @@ application from booting. The admin API's health endpoints report the state:
 - If the read loop loses Redis it retries with backoff from its last position,
   so updates published during a short outage are delivered once it reconnects.
 
+### Subscription API
+
+When the hub's `subscriptions` directive is on, each replica also publishes its
+subscribers to a Redis hash, `<stream>:subscribers`. The subscription API
+(`/.well-known/mercure/subscriptions`) on any replica then lists the
+subscribers of every replica, with their payloads. Subscription events go
+through the stream like any update, so every replica emits them.
+
+- Replicas refresh their entry every 10 seconds. A replica that stops without
+  cleaning up, such as after a crash, drops out of the listing after 30
+  seconds, and its entries are deleted by the next replica that reads them.
+- Subscriber changes are written asynchronously, so a new subscriber can take a
+  moment to appear on other replicas. After Redis loses data (a restart without
+  persistence), each replica rewrites its entries on its next refresh.
+- Without the `subscriptions` directive nothing is written to the hash.
+
 ## Security
 
 - Anyone who can write to the Redis stream can publish to any topic, private
@@ -159,9 +207,6 @@ application from booting. The admin API's health endpoints report the state:
 
 ## Limitations
 
-- The subscription API (`/.well-known/mercure/subscriptions`) lists only the
-  subscribers connected to the replica that answers. Subscription events are
-  published through the stream, so every replica still receives them.
 - A requested `Last-Event-ID` is searched for among the last
   `max(max_length, 10000)` entries. If it is not found the hub answers with
   `earliest`, telling the client to fetch the current state. If an ID was
@@ -169,7 +214,6 @@ application from booting. The admin API's health endpoints report the state:
 - As with the bolt transport, a replay of more than about 1,000 matching
   updates disconnects the subscriber, because Mercure buffers that many updates
   per subscriber.
-- Redis Cluster and Sentinel URLs are not supported yet.
 
 ## Development
 
@@ -179,7 +223,10 @@ The integration tests need a Redis server and are skipped without one:
 OPENCURE_REDIS_URL=redis://127.0.0.1:6379/0 go test -race ./...
 ```
 
-Each test uses its own stream and deletes it afterwards.
+Each test uses its own stream and deletes it afterwards. To run them against
+Sentinel or Cluster, set `OPENCURE_REDIS_MODE` to `sentinel` or `cluster` and
+`OPENCURE_REDIS_URL` to a URL in the matching form. One test, which simulates
+Redis starting late with a TCP proxy, runs in standalone mode only.
 
 ## License
 
