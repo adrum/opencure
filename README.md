@@ -24,6 +24,12 @@ Caddy modules are compiled in: Go has no runtime plugin loading that Caddy
 supports, so you build a binary that includes opencure with
 [xcaddy](https://github.com/caddyserver/xcaddy).
 
+xcaddy fetches `github.com/adrum/opencure` through the Go module proxy. Append
+a version to pin it (`--with github.com/adrum/opencure@v0.1.0`), or point it at
+a local checkout to build unreleased changes
+(`--with github.com/adrum/opencure=/path/to/opencure`; in a Docker build, copy
+the checkout into the builder stage first).
+
 ### Standalone Mercure hub
 
 ```console
