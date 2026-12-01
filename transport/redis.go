@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dunglas/mercure"
 	"github.com/redis/go-redis/v9"
@@ -33,7 +35,8 @@ const (
 	// requested Last-Event-ID, mirroring the Bolt transport's bound.
 	minHistoryScan int64 = 10000
 
-	// historyPageSize is the number of entries fetched per XREVRANGE call.
+	// historyPageSize is the number of entries fetched per XRANGE call, and
+	// examined per XREVRANGE call by the history lookup script.
 	historyPageSize int64 = 200
 
 	// readBlock is how long a single XREAD call blocks waiting for entries.
@@ -42,12 +45,71 @@ const (
 	// readCount is the maximum number of entries returned by a single XREAD call.
 	readCount int64 = 500
 
-	// liveTimeout is how long the read loop may fail continuously before Live reports an error.
+	// maxBackoff caps the delay between attempts while Redis is unreachable.
+	maxBackoff = 5 * time.Second
+
+	// liveTimeout is how long the read loop may go without completing an
+	// iteration before Live reports an error.
 	liveTimeout = time.Minute
+
+	// emptyStreamID is the cursor of a stream with no entries.
+	emptyStreamID = "0-0"
 
 	fieldID     = "id"
 	fieldUpdate = "update"
 )
+
+// historyStartScript finds where a history replay starts, without sending
+// entries over the network. It walks the stream backwards from ARGV[1] over at
+// most ARGV[3] entries, ARGV[4] per XREVRANGE call.
+//
+// With a target id in ARGV[2], it returns "(" followed by the stream ID of the
+// most recent entry carrying that id, the exclusive start of the replay, or
+// nil when the id is not within the window. With an empty target (a request
+// for the earliest history), it returns the inclusive start of the window:
+// "-" when the whole stream fits in it.
+var historyStartScript = redis.NewScript(`
+local key, to_id, target = KEYS[1], ARGV[1], ARGV[2]
+local limit, page = tonumber(ARGV[3]), tonumber(ARGV[4])
+
+if target == '' and redis.call('XLEN', key) <= limit then
+	return '-'
+end
+
+local end_id, scanned, oldest = to_id, 0, nil
+while scanned < limit do
+	local n = math.min(page, limit - scanned)
+	local entries = redis.call('XREVRANGE', key, end_id, '-', 'COUNT', n)
+	for _, e in ipairs(entries) do
+		scanned = scanned + 1
+		oldest = e[1]
+		if target ~= '' then
+			local f = e[2]
+			for i = 1, #f, 2 do
+				if f[i] == 'id' then
+					if f[i + 1] == target then
+						return '(' .. e[1]
+					end
+					break
+				end
+			end
+		end
+	end
+	if #entries < n then
+		break
+	end
+	end_id = '(' .. entries[#entries][1]
+end
+
+if target == '' then
+	if scanned < limit or oldest == nil then
+		return '-'
+	end
+	return oldest
+end
+
+return false
+`)
 
 // Options configures a RedisTransport.
 type Options struct {
@@ -69,6 +131,7 @@ type RedisTransport struct {
 	subscribers *mercure.SubscriberList
 	stream      string
 	maxLength   int64
+	minScan     int64
 
 	// lastStreamID is the ID of the last stream entry fanned out to local
 	// subscribers; it is the boundary between history and live updates.
@@ -76,7 +139,11 @@ type RedisTransport struct {
 	// lastEventID is the Mercure ID of the update stored at lastStreamID.
 	lastEventID string
 
-	lastReadOK atomic.Int64 // Unix nanoseconds of the last successful read.
+	// bootstrapped is set once the read cursor has been positioned at the
+	// stream's last entry; until then nothing is read or replayed.
+	bootstrapped atomic.Bool
+	// lastLoop is the time, in Unix nanoseconds, the read loop last ran.
+	lastLoop atomic.Int64
 
 	cancel     context.CancelFunc
 	done       chan struct{}
@@ -87,8 +154,12 @@ type RedisTransport struct {
 // NewRedisTransport creates a transport using client. The transport takes
 // ownership of client and closes it in Close.
 //
-// The constructor fetches the stream's last entry so that live delivery starts
-// exactly after it. If Redis is unreachable it returns an error.
+// The constructor tries once, bounded by ctx, to position its read cursor at
+// the stream's last entry. If Redis is unreachable it still returns the
+// transport, logs a warning and keeps retrying in the background: Ready
+// reports an error until it succeeds, and Dispatch fails while Redis is down.
+// The returned error is reserved for future validation and is currently
+// always nil.
 func NewRedisTransport(
 	ctx context.Context,
 	client redis.UniversalClient,
@@ -114,16 +185,18 @@ func NewRedisTransport(
 		subscribers: subscriberList,
 		stream:      opts.Stream,
 		maxLength:   opts.MaxLength,
+		minScan:     minHistoryScan,
 		lastEventID: mercure.EarliestLastEventID,
 		done:        make(chan struct{}),
 		closed:      make(chan struct{}),
 	}
 
-	if err := t.bootstrap(ctx); err != nil {
-		return nil, err
+	if err := t.bootstrap(ctx); err != nil && logger.Enabled(ctx, slog.LevelWarn) {
+		logger.LogAttrs(ctx, slog.LevelWarn, "Redis unreachable, the transport will retry in the background",
+			slog.String("stream", t.stream), slog.Any("error", err))
 	}
 
-	t.lastReadOK.Store(time.Now().UnixNano())
+	t.lastLoop.Store(time.Now().UnixNano())
 
 	loopCtx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
@@ -140,7 +213,10 @@ func (t *RedisTransport) bootstrap(ctx context.Context) error {
 		return fmt.Errorf("opencure: reading last entry of stream %q: %w", t.stream, err)
 	}
 
-	t.lastStreamID = "0-0"
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.lastStreamID = emptyStreamID
 
 	if len(msgs) == 1 {
 		t.lastStreamID = msgs[0].ID
@@ -148,6 +224,8 @@ func (t *RedisTransport) bootstrap(ctx context.Context) error {
 			t.lastEventID = id
 		}
 	}
+
+	t.bootstrapped.Store(true)
 
 	return nil
 }
@@ -178,15 +256,50 @@ func encodeUpdate(u *mercure.Update) ([]byte, error) {
 	return b, nil
 }
 
+// errInvalidEntry is returned for stream entries that are not well-formed updates.
+var errInvalidEntry = errors.New("opencure: invalid stream entry")
+
+// validProtocolString reports whether s is valid UTF-8 without control or
+// Unicode format characters, the constraint Mercure puts on ids, event types
+// and topics. Entries are checked when read back because anyone with write
+// access to Redis can add them: a CR or LF in an id or type would otherwise
+// inject fields into subscribers' event streams.
+func validProtocolString(s string) bool {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+
+		if r <= 0x1F || (r >= 0x7F && r <= 0x9F) || unicode.Is(unicode.Cf, r) {
+			return false
+		}
+
+		i += size
+	}
+
+	return true
+}
+
 func decodeMessage(msg redis.XMessage) (*mercure.Update, error) {
 	raw, ok := msg.Values[fieldUpdate].(string)
 	if !ok {
-		return nil, fmt.Errorf("opencure: stream entry %s has no %q field", msg.ID, fieldUpdate)
+		return nil, fmt.Errorf("%w %s: no %q field", errInvalidEntry, msg.ID, fieldUpdate)
 	}
 
 	var w wireUpdate
 	if err := json.Unmarshal([]byte(raw), &w); err != nil {
-		return nil, fmt.Errorf("opencure: decoding stream entry %s: %w", msg.ID, err)
+		return nil, fmt.Errorf("%w %s: %w", errInvalidEntry, msg.ID, err)
+	}
+
+	if w.ID == "" || !validProtocolString(w.ID) || !validProtocolString(w.Type) || len(w.Topics) == 0 {
+		return nil, fmt.Errorf("%w %s: malformed id, type or topics", errInvalidEntry, msg.ID)
+	}
+
+	for _, topic := range w.Topics {
+		if !validProtocolString(topic) {
+			return nil, fmt.Errorf("%w %s: malformed topic", errInvalidEntry, msg.ID)
+		}
 	}
 
 	return &mercure.Update{
@@ -194,6 +307,13 @@ func decodeMessage(msg redis.XMessage) (*mercure.Update, error) {
 		Topics:  w.Topics,
 		Private: w.Private,
 	}, nil
+}
+
+func (t *RedisTransport) logInvalidEntry(ctx context.Context, err error) {
+	if t.logger.Enabled(ctx, slog.LevelError) {
+		t.logger.LogAttrs(ctx, slog.LevelError, "Skipping invalid stream entry",
+			slog.String("stream", t.stream), slog.Any("error", err))
+	}
 }
 
 func (t *RedisTransport) isClosed() bool {
@@ -261,10 +381,20 @@ func (t *RedisTransport) AddSubscriber(ctx context.Context, s *mercure.LocalSubs
 	return nil
 }
 
+// historyScanLimit bounds the number of entries searched for a Last-Event-ID.
+func (t *RedisTransport) historyScanLimit() int64 {
+	if t.maxLength > t.minScan {
+		return t.maxLength
+	}
+
+	return t.minScan
+}
+
 // dispatchHistory replays the updates following s.RequestLastEventID, up to
 // and including toStreamID. It always calls s.HistoryDispatched exactly once.
 func (t *RedisTransport) dispatchHistory(ctx context.Context, s *mercure.LocalSubscriber, toStreamID string) error {
-	if toStreamID == "0-0" {
+	// Empty stream, or Redis not reached yet: there is no history to replay.
+	if toStreamID == "" || toStreamID == emptyStreamID {
 		s.HistoryDispatched(mercure.EarliestLastEventID)
 
 		return nil
@@ -272,14 +402,15 @@ func (t *RedisTransport) dispatchHistory(ctx context.Context, s *mercure.LocalSu
 
 	earliest := s.RequestLastEventID == mercure.EarliestLastEventID
 
-	updates, found, err := t.collectHistory(ctx, toStreamID, s.RequestLastEventID, earliest)
-	if err != nil {
-		s.HistoryDispatched(mercure.EarliestLastEventID)
-
-		return err
+	target := s.RequestLastEventID
+	if earliest {
+		target = ""
 	}
 
-	if !earliest && !found {
+	start, err := historyStartScript.Run(ctx, t.client, []string{t.stream},
+		toStreamID, target, t.historyScanLimit(), historyPageSize).Text()
+
+	if errors.Is(err, redis.Nil) {
 		// Nothing replayed: "earliest" tells the subscriber to re-fetch state.
 		s.HistoryDispatched(mercure.EarliestLastEventID)
 
@@ -291,97 +422,52 @@ func (t *RedisTransport) dispatchHistory(ctx context.Context, s *mercure.LocalSu
 		return nil
 	}
 
-	for _, u := range updates {
-		if s.Match(u) && !s.Dispatch(ctx, u, true) {
-			break
-		}
-	}
-
+	responseLastEventID := s.RequestLastEventID // Known to the subscriber: echoing it is no disclosure.
 	if earliest {
-		s.HistoryDispatched(mercure.EarliestLastEventID)
-	} else {
-		// The subscriber already knows this id; echoing it is not a disclosure.
-		s.HistoryDispatched(s.RequestLastEventID)
+		responseLastEventID = mercure.EarliestLastEventID
 	}
 
-	return nil
-}
+	if err != nil {
+		s.HistoryDispatched(responseLastEventID)
 
-// historyScanLimit bounds the number of entries searched for a Last-Event-ID.
-func (t *RedisTransport) historyScanLimit() int64 {
-	if t.maxLength > minHistoryScan {
-		return t.maxLength
+		return fmt.Errorf("opencure: locating history in stream %q: %w", t.stream, err)
 	}
 
-	return minHistoryScan
+	err = t.replay(ctx, s, start, toStreamID)
+
+	s.HistoryDispatched(responseLastEventID)
+
+	return err
 }
 
-// collectHistory walks the stream backwards from toStreamID. With earliest set
-// it returns up to historyScanLimit entries; otherwise it returns the entries
-// following the most recent occurrence of lastEventID, and whether it was found
-// within the scan limit. Updates are returned in stream order.
-func (t *RedisTransport) collectHistory(
-	ctx context.Context,
-	toStreamID, lastEventID string,
-	earliest bool,
-) ([]*mercure.Update, bool, error) {
-	limit := t.historyScanLimit()
-
-	var (
-		reversed []*mercure.Update
-		scanned  int64
-		found    bool
-	)
-
-	end := toStreamID
-
-scan:
-	for scanned < limit {
-		msgs, err := t.client.XRevRangeN(ctx, t.stream, end, "-", min(historyPageSize, limit-scanned)).Result()
+// replay dispatches the entries from start to end (inclusive) matching s, a
+// page at a time, until the subscriber can take no more.
+func (t *RedisTransport) replay(ctx context.Context, s *mercure.LocalSubscriber, start, end string) error {
+	for {
+		msgs, err := t.client.XRangeN(ctx, t.stream, start, end, historyPageSize).Result()
 		if err != nil {
-			return nil, false, fmt.Errorf("opencure: reading history of stream %q: %w", t.stream, err)
+			return fmt.Errorf("opencure: reading history of stream %q: %w", t.stream, err)
 		}
 
 		for _, msg := range msgs {
-			scanned++
-
-			if !earliest {
-				if id, _ := msg.Values[fieldID].(string); id == lastEventID {
-					found = true
-
-					break scan
-				}
-			}
-
 			u, err := decodeMessage(msg)
 			if err != nil {
-				if t.logger.Enabled(ctx, slog.LevelError) {
-					t.logger.LogAttrs(ctx, slog.LevelError, "Skipping undecodable stream entry", slog.Any("error", err))
-				}
+				t.logInvalidEntry(ctx, err)
 
 				continue
 			}
 
-			reversed = append(reversed, u)
+			if s.Match(u) && !s.Dispatch(ctx, u, true) {
+				return nil // Disconnected, typically because its buffer is full.
+			}
 		}
 
 		if int64(len(msgs)) < historyPageSize {
-			break
+			return nil
 		}
 
-		end = "(" + msgs[len(msgs)-1].ID
+		start = "(" + msgs[len(msgs)-1].ID
 	}
-
-	if !earliest && !found {
-		return nil, false, nil
-	}
-
-	updates := make([]*mercure.Update, len(reversed))
-	for i, u := range reversed {
-		updates[len(reversed)-1-i] = u
-	}
-
-	return updates, found, nil
 }
 
 // RemoveSubscriber removes a subscriber from the transport.
@@ -421,7 +507,35 @@ func (t *RedisTransport) readLoop(ctx context.Context) {
 
 	backoff := 100 * time.Millisecond
 
+	wait := func() bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, maxBackoff)
+
+		return true
+	}
+
 	for {
+		t.lastLoop.Store(time.Now().UnixNano())
+
+		if !t.bootstrapped.Load() {
+			if err := t.bootstrap(ctx); err != nil {
+				if ctx.Err() != nil || !wait() {
+					return
+				}
+
+				continue
+			}
+
+			if t.logger.Enabled(ctx, slog.LevelInfo) {
+				t.logger.LogAttrs(ctx, slog.LevelInfo, "Connected to Redis", slog.String("stream", t.stream))
+			}
+		}
+
 		t.mu.RLock()
 		cursor := t.lastStreamID
 		t.mu.RUnlock()
@@ -442,19 +556,14 @@ func (t *RedisTransport) readLoop(ctx context.Context) {
 					slog.String("stream", t.stream), slog.Any("error", err))
 			}
 
-			select {
-			case <-ctx.Done():
+			if !wait() {
 				return
-			case <-time.After(backoff):
 			}
-
-			backoff = min(backoff*2, 5*time.Second)
 
 			continue
 		}
 
 		backoff = 100 * time.Millisecond
-		t.lastReadOK.Store(time.Now().UnixNano())
 
 		for _, stream := range streams {
 			t.fanOut(ctx, stream.Messages)
@@ -471,9 +580,7 @@ func (t *RedisTransport) fanOut(ctx context.Context, msgs []redis.XMessage) {
 
 		u, err := decodeMessage(msg)
 		if err != nil {
-			if t.logger.Enabled(ctx, slog.LevelError) {
-				t.logger.LogAttrs(ctx, slog.LevelError, "Skipping undecodable stream entry", slog.Any("error", err))
-			}
+			t.logInvalidEntry(ctx, err)
 
 			continue
 		}
@@ -486,10 +593,14 @@ func (t *RedisTransport) fanOut(ctx context.Context, msgs []redis.XMessage) {
 	}
 }
 
-// Ready reports whether Redis answers a PING.
+// Ready reports whether the transport is connected to Redis and Redis answers a PING.
 func (t *RedisTransport) Ready(ctx context.Context) error {
 	if t.isClosed() {
 		return mercure.ErrClosedTransport
+	}
+
+	if !t.bootstrapped.Load() {
+		return fmt.Errorf("opencure: not connected to redis yet (stream %q)", t.stream)
 	}
 
 	if err := t.client.Ping(ctx).Err(); err != nil {
@@ -499,14 +610,18 @@ func (t *RedisTransport) Ready(ctx context.Context) error {
 	return nil
 }
 
-// Live reports an error when the read loop has been failing for longer than a minute.
+// Live reports an error when the read loop has stalled for more than a minute.
+//
+// A Redis outage alone does not fail it: restarting the process would not
+// bring Redis back, and with the hub embedded in an application server it
+// would restart the application too. Ready reports outages instead.
 func (t *RedisTransport) Live(_ context.Context) error {
 	if t.isClosed() {
 		return mercure.ErrClosedTransport
 	}
 
-	if since := time.Since(time.Unix(0, t.lastReadOK.Load())); since > liveTimeout {
-		return fmt.Errorf("opencure: no successful read from stream %q for %s", t.stream, since.Round(time.Second))
+	if since := time.Since(time.Unix(0, t.lastLoop.Load())); since > liveTimeout {
+		return fmt.Errorf("opencure: read loop of stream %q stalled for %s", t.stream, since.Round(time.Second))
 	}
 
 	return nil

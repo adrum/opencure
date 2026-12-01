@@ -33,8 +33,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// connectTimeout bounds the initial connection to Redis during provisioning.
-const connectTimeout = 10 * time.Second
+// connectTimeout bounds the first attempt to reach Redis during provisioning.
+// An unreachable Redis does not fail provisioning: the transport keeps
+// retrying in the background, so the server (and, with FrankenPHP, the PHP
+// application) starts anyway, and the readiness check reports the outage.
+const connectTimeout = 3 * time.Second
 
 func init() { //nolint:gochecknoinits
 	caddy.RegisterModule(&Redis{})

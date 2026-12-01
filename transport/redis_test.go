@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"sync"
@@ -403,7 +405,7 @@ func TestHealth(t *testing.T) {
 	require.NoError(t, tr.Ready(t.Context()))
 	require.NoError(t, tr.Live(t.Context()))
 
-	tr.lastReadOK.Store(time.Now().Add(-2 * liveTimeout).UnixNano())
+	tr.lastLoop.Store(time.Now().Add(-2 * liveTimeout).UnixNano())
 	require.Error(t, tr.Live(t.Context()))
 }
 
@@ -432,12 +434,184 @@ func TestClose(t *testing.T) {
 	assert.True(t, errors.Is(tr.Ready(t.Context()), mercure.ErrClosedTransport))
 }
 
-func TestUnreachableRedis(t *testing.T) {
+func TestUnreachableRedisDoesNotFailStartup(t *testing.T) {
 	t.Parallel()
 
-	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 200 * time.Millisecond, MaxRetries: -1})
-	defer client.Close()
+	client := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", DialTimeout: 100 * time.Millisecond, MaxRetries: -1, ContextTimeoutEnabled: true})
 
-	_, err := NewRedisTransport(t.Context(), client, mercure.NewSubscriberList(0), slog.Default(), Options{})
-	require.Error(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	tr, err := NewRedisTransport(ctx, client, mercure.NewSubscriberList(0), slog.Default(), Options{Stream: "opencure-test:unreachable"})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, tr.Close(context.Background())) })
+
+	require.Error(t, tr.Ready(t.Context()))
+	require.NoError(t, tr.Live(t.Context()), "a Redis outage must not fail the liveness check")
+	require.Error(t, tr.Dispatch(t.Context(), &mercure.Update{Topics: []string{testTopic}}))
+
+	s := newSubscriber(t, "some-id", []string{testTopic}, nil)
+	require.NoError(t, tr.AddSubscriber(t.Context(), s), "subscribing works without Redis, with no history")
+}
+
+// proxyLater reserves a local address and returns it with a function that
+// starts forwarding it to target.
+func proxyLater(t *testing.T, target string) (string, func()) {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+
+	return addr, func() {
+		ln, err := net.Listen("tcp", addr)
+		require.NoError(t, err)
+
+		t.Cleanup(func() { _ = ln.Close() })
+
+		go func() {
+			for {
+				in, err := ln.Accept()
+				if err != nil {
+					return
+				}
+
+				out, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = in.Close()
+
+					continue
+				}
+
+				go func() { _, _ = io.Copy(out, in); _ = out.Close() }()
+				go func() { _, _ = io.Copy(in, out); _ = in.Close() }()
+			}
+		}()
+	}
+}
+
+func TestConnectsWhenRedisComesUpLater(t *testing.T) {
+	t.Parallel()
+
+	stream := testStream(t)
+	opts := redisOptions(t)
+	addr, start := proxyLater(t, opts.Addr)
+
+	lateOpts := *opts
+	lateOpts.Addr = addr
+	lateOpts.DialTimeout = 100 * time.Millisecond
+	lateOpts.MaxRetries = -1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	late, err := NewRedisTransport(ctx, redis.NewClient(&lateOpts), mercure.NewSubscriberList(0), slog.Default(), Options{Stream: stream})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { require.NoError(t, late.Close(context.Background())) })
+	require.Error(t, late.Ready(t.Context()))
+
+	start()
+
+	require.Eventually(t, func() bool { return late.Ready(t.Context()) == nil }, 15*time.Second, 50*time.Millisecond)
+
+	s := newSubscriber(t, "", []string{testTopic}, nil)
+	require.NoError(t, late.AddSubscriber(t.Context(), s))
+
+	dispatch(t, newTransport(t, stream, 0), "1", false)
+	assert.Equal(t, "1", receive(t, s).ID)
+}
+
+func TestInvalidEntriesAreSkipped(t *testing.T) {
+	t.Parallel()
+
+	stream := testStream(t)
+	tr := newTransport(t, stream, 0)
+
+	s := newSubscriber(t, "", []string{testTopic}, nil)
+	require.NoError(t, tr.AddSubscriber(t.Context(), s))
+
+	// Entries written straight to Redis, bypassing Dispatch.
+	for _, raw := range []string{
+		`{"id":"x\nevent: injected","data":"d","topics":["` + testTopic + `"]}`,
+		`{"id":"x","type":"t\r\ndata: injected","data":"d","topics":["` + testTopic + `"]}`,
+		`{"id":"x","data":"d","topics":[]}`,
+		`{"id":"","data":"d","topics":["` + testTopic + `"]}`,
+		`not json`,
+	} {
+		require.NoError(t, tr.client.XAdd(t.Context(), &redis.XAddArgs{Stream: stream, Values: []any{fieldID, "x", fieldUpdate, raw}}).Err())
+	}
+
+	require.NoError(t, tr.client.XAdd(t.Context(), &redis.XAddArgs{Stream: stream, Values: []any{"other", "field"}}).Err())
+
+	dispatch(t, tr, "valid", false)
+	assert.Equal(t, "valid", receive(t, s).ID)
+	assertNothingReceived(t, s)
+
+	replay := newSubscriber(t, mercure.EarliestLastEventID, []string{testTopic}, nil)
+	require.NoError(t, tr.AddSubscriber(t.Context(), replay))
+	assert.Equal(t, "valid", receive(t, replay).ID)
+	assertNothingReceived(t, replay)
+}
+
+func TestHistoryWindowOnUntrimmedStream(t *testing.T) {
+	t.Parallel()
+
+	stream := testStream(t)
+	tr := newTransport(t, stream, -1)
+	tr.minScan = 5
+
+	for i := 1; i <= 20; i++ {
+		dispatch(t, tr, strconv.Itoa(i), false)
+	}
+
+	waitForLastEventID(t, tr, "20")
+
+	t.Run("earliest replays the most recent window", func(t *testing.T) {
+		s := newSubscriber(t, mercure.EarliestLastEventID, []string{testTopic}, nil)
+		require.NoError(t, tr.AddSubscriber(t.Context(), s))
+
+		for i := 16; i <= 20; i++ {
+			assert.Equal(t, strconv.Itoa(i), receive(t, s).ID)
+		}
+
+		assertNothingReceived(t, s)
+	})
+
+	t.Run("an id inside the window is found", func(t *testing.T) {
+		s := newSubscriber(t, "16", []string{testTopic}, nil)
+		require.NoError(t, tr.AddSubscriber(t.Context(), s))
+
+		for i := 17; i <= 20; i++ {
+			assert.Equal(t, strconv.Itoa(i), receive(t, s).ID)
+		}
+
+		assertNothingReceived(t, s)
+	})
+
+	t.Run("an id outside the window is not", func(t *testing.T) {
+		s := newSubscriber(t, "3", []string{testTopic}, nil)
+		require.NoError(t, tr.AddSubscriber(t.Context(), s))
+		assertNothingReceived(t, s)
+	})
+}
+
+func TestReusedIDResolvesToMostRecent(t *testing.T) {
+	t.Parallel()
+
+	tr := newTransport(t, testStream(t), 0)
+
+	for _, id := range []string{"a", "dup", "b", "dup", "c"} {
+		dispatch(t, tr, id, false)
+	}
+
+	waitForLastEventID(t, tr, "c")
+
+	s := newSubscriber(t, "dup", []string{testTopic}, nil)
+	require.NoError(t, tr.AddSubscriber(t.Context(), s))
+	assert.Equal(t, "c", receive(t, s).ID)
+	assertNothingReceived(t, s)
 }
