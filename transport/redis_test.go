@@ -22,9 +22,9 @@ import (
 
 const testTopic = "https://example.com/books/1"
 
-// redisOptions returns the connection options of the test Redis server, set
-// with OPENCURE_REDIS_URL, or skips the test.
-func redisOptions(t *testing.T) *redis.Options {
+// testClient returns a client for the test Redis deployment, configured with
+// OPENCURE_REDIS_URL and OPENCURE_REDIS_MODE, or skips the test.
+func testClient(t *testing.T) redis.UniversalClient {
 	t.Helper()
 
 	url := os.Getenv("OPENCURE_REDIS_URL")
@@ -32,7 +32,26 @@ func redisOptions(t *testing.T) *redis.Options {
 		t.Skip("OPENCURE_REDIS_URL is not set")
 	}
 
-	opts, err := redis.ParseURL(url)
+	c, err := NewClient(testMode(), url)
+	require.NoError(t, err)
+
+	return c
+}
+
+func testMode() Mode {
+	return Mode(os.Getenv("OPENCURE_REDIS_MODE"))
+}
+
+// standaloneOptions returns the options of a standalone test server, or
+// skips tests that need to manipulate the connection itself.
+func standaloneOptions(t *testing.T) *redis.Options {
+	t.Helper()
+
+	if m := testMode(); m != "" && m != ModeStandalone {
+		t.Skip("requires a standalone Redis")
+	}
+
+	opts, err := redis.ParseURL(os.Getenv("OPENCURE_REDIS_URL"))
 	require.NoError(t, err)
 
 	opts.ContextTimeoutEnabled = true
@@ -49,7 +68,7 @@ func testStream(t *testing.T) string {
 	stream := "opencure-test:" + t.Name() + ":" + hex.EncodeToString(b)
 
 	t.Cleanup(func() {
-		c := redis.NewClient(redisOptions(t))
+		c := testClient(t)
 		defer c.Close()
 
 		_ = c.Del(context.Background(), stream).Err()
@@ -61,7 +80,7 @@ func testStream(t *testing.T) string {
 func newTransport(t *testing.T, stream string, maxLength int64) *RedisTransport {
 	t.Helper()
 
-	tr, err := NewRedisTransport(t.Context(), redis.NewClient(redisOptions(t)), mercure.NewSubscriberList(0), slog.Default(), Options{
+	tr, err := NewRedisTransport(t.Context(), testClient(t), mercure.NewSubscriberList(0), slog.Default(), Options{
 		Stream:    stream,
 		MaxLength: maxLength,
 	})
@@ -412,7 +431,7 @@ func TestHealth(t *testing.T) {
 func TestClose(t *testing.T) {
 	t.Parallel()
 
-	tr, err := NewRedisTransport(t.Context(), redis.NewClient(redisOptions(t)), mercure.NewSubscriberList(0), slog.Default(), Options{
+	tr, err := NewRedisTransport(t.Context(), testClient(t), mercure.NewSubscriberList(0), slog.Default(), Options{
 		Stream: testStream(t),
 	})
 	require.NoError(t, err)
@@ -497,7 +516,7 @@ func TestConnectsWhenRedisComesUpLater(t *testing.T) {
 	t.Parallel()
 
 	stream := testStream(t)
-	opts := redisOptions(t)
+	opts := standaloneOptions(t)
 	addr, start := proxyLater(t, opts.Addr)
 
 	lateOpts := *opts

@@ -30,7 +30,6 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/dunglas/mercure"
 	mercurecaddy "github.com/dunglas/mercure/caddy"
-	"github.com/redis/go-redis/v9"
 )
 
 // connectTimeout bounds the first attempt to reach Redis during provisioning.
@@ -46,8 +45,12 @@ func init() { //nolint:gochecknoinits
 // Redis is the Caddy module providing the Redis Streams transport.
 type Redis struct {
 	// URL is the Redis connection URL: redis://[[user]:password@]host[:port][/db]
-	// or rediss:// for TLS.
+	// or rediss:// for TLS. See transport.NewClient for the Sentinel and
+	// Cluster forms.
 	URL string `json:"url,omitempty"`
+
+	// Mode is standalone (the default), sentinel or cluster.
+	Mode transport.Mode `json:"mode,omitempty"`
 
 	// Stream is the Redis stream key shared by all hub instances.
 	Stream string `json:"stream,omitempty"`
@@ -79,13 +82,13 @@ func (r *Redis) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("opencure: the redis transport requires a url")
 	}
 
-	opts, err := redis.ParseURL(r.URL)
+	// Validate the URL now, so configuration errors fail provisioning.
+	probe, err := transport.NewClient(r.Mode, r.URL)
 	if err != nil {
-		return fmt.Errorf("opencure: invalid redis url: %w", err)
+		return err //nolint:wrapcheck
 	}
 
-	// Honor request and health-check context deadlines on Redis commands.
-	opts.ContextTimeoutEnabled = true
+	_ = probe.Close()
 
 	var key bytes.Buffer
 	if err := gob.NewEncoder(&key).Encode(r); err != nil {
@@ -99,7 +102,10 @@ func (r *Redis) Provision(ctx caddy.Context) error {
 	cacheSize, _ := ctx.Value(mercurecaddy.SubscriberListCacheSizeContextKey).(int)
 
 	destructor, _, err := mercurecaddy.TransportUsagePool.LoadOrNew(r.transportKey, func() (caddy.Destructor, error) {
-		client := redis.NewClient(opts)
+		client, err := transport.NewClient(r.Mode, r.URL)
+		if err != nil {
+			return nil, err //nolint:wrapcheck
+		}
 
 		connectCtx, cancel := context.WithTimeout(ctx, connectTimeout)
 		defer cancel()
@@ -146,6 +152,18 @@ func (r *Redis) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				}
 
 				r.URL = d.Val()
+
+			case "mode":
+				if !d.NextArg() {
+					return d.ArgErr()
+				}
+
+				switch m := transport.Mode(d.Val()); m {
+				case transport.ModeStandalone, transport.ModeSentinel, transport.ModeCluster:
+					r.Mode = m
+				default:
+					return d.Errf("unknown redis mode %q (want standalone, sentinel or cluster)", d.Val())
+				}
 
 			case "stream":
 				if !d.NextArg() {
