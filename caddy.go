@@ -90,6 +90,9 @@ func (r *Redis) Provision(ctx caddy.Context) error {
 
 	_ = probe.Close()
 
+	// Subscriber presence is only needed by the subscriptions API.
+	subscriptions, _ := ctx.Value(mercurecaddy.SubscriptionsContextKey).(bool)
+
 	var key bytes.Buffer
 	if err := gob.NewEncoder(&key).Encode(r); err != nil {
 		return fmt.Errorf("opencure: computing transport key: %w", err)
@@ -97,6 +100,7 @@ func (r *Redis) Provision(ctx caddy.Context) error {
 
 	hubName, _ := ctx.Value(mercurecaddy.HubNameContextKey).(string)
 	key.WriteString(hubName)
+	key.WriteString(fmt.Sprint(subscriptions))
 	r.transportKey = key.String()
 
 	cacheSize, _ := ctx.Value(mercurecaddy.SubscriberListCacheSizeContextKey).(int)
@@ -115,7 +119,7 @@ func (r *Redis) Provision(ctx caddy.Context) error {
 			client,
 			mercure.NewSubscriberList(cacheSize),
 			ctx.Slogger(),
-			transport.Options{Stream: r.Stream, MaxLength: r.MaxLength},
+			transport.Options{Stream: r.Stream, MaxLength: r.MaxLength, Presence: subscriptions},
 		)
 		if err != nil {
 			_ = client.Close()

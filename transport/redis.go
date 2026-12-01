@@ -120,6 +120,16 @@ type Options struct {
 	// (XADD MAXLEN ~). Zero selects DefaultMaxLength, a negative value
 	// disables trimming.
 	MaxLength int64
+
+	// Presence publishes this instance's subscribers to Redis so that
+	// GetSubscribers, and so the subscription API, lists the subscribers of
+	// every instance. Enable it when the hub's subscriptions API is on.
+	Presence bool
+
+	// HeartbeatInterval is how often an instance refreshes its presence.
+	// An instance is considered gone after three missed heartbeats. Zero
+	// selects DefaultHeartbeatInterval.
+	HeartbeatInterval time.Duration
 }
 
 // RedisTransport implements mercure.Transport on top of Redis Streams.
@@ -132,6 +142,9 @@ type RedisTransport struct {
 	stream      string
 	maxLength   int64
 	minScan     int64
+
+	presence          *presence // nil unless Options.Presence is set
+	topicMatcherStore *mercure.TopicMatcherStore
 
 	// lastStreamID is the ID of the last stream entry fanned out to local
 	// subscribers; it is the boundary between history and live updates.
@@ -197,6 +210,10 @@ func NewRedisTransport(
 	}
 
 	t.lastLoop.Store(time.Now().UnixNano())
+
+	if opts.Presence {
+		t.presence = newPresence(client, logger, t.stream, opts.HeartbeatInterval, t.localSubscribers)
+	}
 
 	loopCtx, cancel := context.WithCancel(context.Background())
 	t.cancel = cancel
@@ -370,6 +387,10 @@ func (t *RedisTransport) AddSubscriber(ctx context.Context, s *mercure.LocalSubs
 	toStreamID := t.lastStreamID
 	t.mu.Unlock()
 
+	if t.presence != nil {
+		t.presence.add(&s.Subscriber)
+	}
+
 	if s.RequestLastEventIDSet {
 		if err := t.dispatchHistory(ctx, s, toStreamID); err != nil {
 			return err
@@ -477,16 +498,18 @@ func (t *RedisTransport) RemoveSubscriber(_ context.Context, s *mercure.LocalSub
 	}
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
 	t.subscribers.Remove(s)
+	t.mu.Unlock()
+
+	if t.presence != nil {
+		t.presence.remove(&s.Subscriber)
+	}
 
 	return nil
 }
 
-// GetSubscribers returns the last event ID and the subscribers connected to
-// this hub instance. Subscribers connected to other instances are not listed.
-func (t *RedisTransport) GetSubscribers(_ context.Context) (string, []*mercure.Subscriber, error) {
+// localSubscribers returns the subscribers connected to this instance.
+func (t *RedisTransport) localSubscribers() []*mercure.Subscriber {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -498,7 +521,39 @@ func (t *RedisTransport) GetSubscribers(_ context.Context) (string, []*mercure.S
 		return true
 	})
 
-	return t.lastEventID, subscribers, nil
+	return subscribers
+}
+
+// GetSubscribers returns the last event ID and the active subscribers. With
+// presence enabled they include the subscribers of every live instance;
+// otherwise only those connected to this instance.
+func (t *RedisTransport) GetSubscribers(ctx context.Context) (string, []*mercure.Subscriber, error) {
+	t.mu.RLock()
+	lastEventID := t.lastEventID
+	tms := t.topicMatcherStore
+	t.mu.RUnlock()
+
+	subscribers := t.localSubscribers()
+
+	if t.presence == nil {
+		return lastEventID, subscribers, nil
+	}
+
+	remote, err := t.presence.remote(ctx, tms)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return lastEventID, append(subscribers, remote...), nil
+}
+
+// SetTopicMatcherStore receives the hub's TopicMatcherStore, used for the
+// subscribers reconstructed from other instances.
+func (t *RedisTransport) SetTopicMatcherStore(store *mercure.TopicMatcherStore) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.topicMatcherStore = store
 }
 
 // readLoop tails the stream and fans entries out to local subscribers until ctx is canceled.
@@ -633,6 +688,10 @@ func (t *RedisTransport) Close(_ context.Context) (err error) {
 		close(t.closed)
 		t.cancel()
 
+		if t.presence != nil {
+			t.presence.close()
+		}
+
 		// Closing the client interrupts the blocking XREAD, which go-redis does
 		// not abort on context cancellation.
 		if cerr := t.client.Close(); cerr != nil {
@@ -658,4 +717,6 @@ var (
 	_ mercure.Transport              = (*RedisTransport)(nil)
 	_ mercure.TransportSubscribers   = (*RedisTransport)(nil)
 	_ mercure.TransportHealthChecker = (*RedisTransport)(nil)
+
+	_ mercure.TransportTopicMatcherStore = (*RedisTransport)(nil)
 )
