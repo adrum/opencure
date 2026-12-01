@@ -103,13 +103,25 @@ mercure {
 | `stream`     | `mercure` | Stream key shared by every replica of one hub. Use a different key for each app sharing a Redis server.      |
 | `max_length` | `10000`   | Approximate number of updates kept as history (`XADD MAXLEN ~`). A negative value disables trimming.         |
 
+If the Redis server is shared with your application, give Mercure its own
+database number (for example `redis://redis:6379/3`). Otherwise a Laravel
+`cache:clear` or any `FLUSHDB` on that database deletes the stream: the hubs
+keep working, but clients lose the history they need to catch up.
+
 Every replica of a hub must use the same `url` and `stream`. Replicas also need
 the same `issuer` keys, and, behind a load balancer, the same
 `resource_identifier`, so a token minted for the hub is accepted by any replica.
 
-The admin API's `/mercure/health/ready` and `/mercure/health/live` endpoints
-report the transport's state: ready fails while Redis does not answer a `PING`,
-live fails once the stream has been unreadable for a minute.
+The hub starts even when Redis is unreachable, and keeps retrying in the
+background. With FrankenPHP this means a Redis outage never stops the PHP
+application from booting. The admin API's health endpoints report the state:
+
+- `/mercure/health/ready` fails until the transport has connected, and
+  whenever Redis does not answer a `PING`. Use it as the readiness probe so
+  traffic only reaches replicas that can deliver updates.
+- `/mercure/health/live` fails only if the transport's read loop stalls. A
+  Redis outage does not fail it, because restarting the process would not
+  bring Redis back.
 
 ## How it works
 
@@ -122,8 +134,28 @@ live fails once the stream has been unreadable for a minute.
   holds newer updates until the replay is done. A reconnect with
   `Last-Event-ID` therefore sees every missed update exactly once.
 - `Last-Event-ID: earliest` replays the retained history.
+- The requested `Last-Event-ID` is located inside Redis by a Lua script, so an
+  unknown ID costs one script call rather than a transfer of the history. The
+  replay then streams entries a page at a time and stops as soon as the
+  subscriber's buffer is full.
 - If the read loop loses Redis it retries with backoff from its last position,
   so updates published during a short outage are delivered once it reconnects.
+
+## Security
+
+- Anyone who can write to the Redis stream can publish to any topic, private
+  topics included, bypassing the hub's JWT checks. Treat Redis write access as
+  equivalent to the publisher key: keep Redis off public networks and require a
+  password or ACL user.
+- Entries read back from Redis are validated: entries whose ID, type or topics
+  contain control characters, or that are not well-formed updates, are skipped
+  and logged. This stops a forged entry from injecting fields into
+  subscribers' event streams.
+- The Redis URL, password included, is part of the Caddy configuration, which
+  Caddy's admin API serves (on localhost by default).
+- History replay is bounded like the bolt transport's: a subscriber asking for
+  `earliest` or an old ID makes the hub read at most `max(max_length, 10000)`
+  entries from Redis, fewer once its buffer fills.
 
 ## Limitations
 
